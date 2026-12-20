@@ -11,14 +11,15 @@ module.exports = (apis)=>{
 
   function createWindow () {
     const win = new BrowserWindow({
-      width: 800,
-      height: 600,
+      width: 1000,
+      height: 660,
+      useContentSize: true,
+      backgroundColor: '#0d1117',
       webPreferences: {
       
       },
 
     })
-    win.webContents.openDevTools({ mode: 'right' })
     win.loadURL('https://localhost:3000/')
   }
 
@@ -33,7 +34,7 @@ module.exports = (apis)=>{
   })
 
 
-
+}
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
       apis_external.disconnect().then(()=>{
@@ -48,4 +49,3 @@ module.exports = (apis)=>{
       
     }
   })
-}

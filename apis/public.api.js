@@ -1,516 +1,632 @@
-const routerApi = require("./router.api");
-const fs = require('fs')
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 const { Worker } = require('worker_threads');
+const routerApi = require('./router.api');
+
+const PUBLIC_DIR = path.join(__dirname, './../public');
+const WORKER_PATH = path.join(__dirname, './../services/bot.service.js');
+const MAX_BOTS = 32;
+const DEFAULT_ACCURACY = 0.38;    // igual que CFG.ACCURACY de bot.service.js: sin tocar el deslizador la mecánica no cambia
+const MAP_BOTS = MAX_BOTS;        // la pantalla principal dibuja todos los bots (máximo 12)
+const MAP_HUMANS = 16;            // y como máximo 16 humanos (H1..H16)
+const HUMAN_EXPIRE_MS = 10000;    // un humano sin señal durante este tiempo desaparece del mapa y libera su sigla
+const TELEMETRY_STALE_MS = 3000;  // un bot sin telemetría durante este tiempo se muestra como desconectado
+const NEXT_TIMEOUT_MS = 6000;     // si un bot no avisa ('next'), se lanza el siguiente igualmente
+const WORKER_GRACE_MS = 2500;     // tiempo para que un bot salga de la partida antes de terminar su hilo
 
 
+// ----------------------------------------------------------------------------------------
+// Navegación: navmesh.glb -> rejilla 2D de celdas transitables.
+// La navmesh tiene cientos de miles de vértices: pathfinding sobre ella dentro de cada bot
+// bloqueaba los hilos y agotaba la memoria. La rejilla se calcula UNA vez aquí y se comparte.
+// ----------------------------------------------------------------------------------------
+const NAV_MAP = { sx: 15 / (1000 * 9.98), sz: 15 / (1000 * 8.47508), ox: -3.90, oz: -1.60 }; // navmesh -> unidades de juego
+const GRID_CELL = 80;                                                                           // unidades de juego por celda
 
+const GLB_TYPES = { 5120: [1, 'readInt8', 127], 5121: [1, 'readUInt8', 255], 5122: [2, 'readInt16LE', 32767],
+  5123: [2, 'readUInt16LE', 65535], 5125: [4, 'readUInt32LE', 0], 5126: [4, 'readFloatLE', 0] };
+const GLB_COMPONENTS = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
 
-let AUsers = null
-const path = require('path')
-const dgram = require('dgram');
-//const BotService = require('./../services/bot.service')
-const PacketQueue = require('./../helpers/packetQueue')
+function readAccessor(json, bin, index) {
+  const acc = json.accessors[index];
+  const view = json.bufferViews[acc.bufferView];
+  const [size, reader, norm] = GLB_TYPES[acc.componentType];
+  const n = GLB_COMPONENTS[acc.type];
+  const base = (view.byteOffset || 0) + (acc.byteOffset || 0);
+  const stride = view.byteStride || size * n;
+  const out = acc.componentType === 5126 || acc.normalized ? new Float32Array(acc.count * n) : new Uint32Array(acc.count * n);
+  for (let i = 0; i < acc.count; i++) {
+    for (let k = 0; k < n; k++) {
+      let v = bin[reader](base + i * stride + k * size);
+      if (acc.normalized && norm) v = Math.max(v / norm, -1);
+      out[i * n + k] = v;
+    }
+  }
+  return out;
+}
+
+/** Primitivas del nodo "Navmesh_Mesh" (o la primera malla): [{ pos: Float32Array xyz, idx: Uint32Array|null }] */
+function readNavmesh(file) {
+  const buf = fs.readFileSync(file);
+  if (buf.length < 20 || buf.readUInt32LE(0) !== 0x46546C67) throw new Error('no es un fichero glb');
+  let json = null, bin = null, off = 12;
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32LE(off), type = buf.readUInt32LE(off + 4);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 0x4E4F534A) json = JSON.parse(data.toString('utf8'));
+    else if (type === 0x004E4942 && !bin) bin = data;
+    off += 8 + len;
+  }
+  if (!json || !bin) throw new Error('glb incompleto');
+  const nodes = json.nodes || [];
+  const node = nodes.find(n => n.name === 'Navmesh_Mesh' && n.mesh !== undefined)
+    || nodes.find(n => n.mesh !== undefined && json.meshes[n.mesh].name === 'Navmesh_Mesh')
+    || nodes.find(n => n.mesh !== undefined);
+  if (!node) throw new Error('el glb no contiene ninguna malla');
+  return json.meshes[node.mesh].primitives.map(p => ({
+    pos: readAccessor(json, bin, p.attributes.POSITION),
+    idx: p.indices !== undefined ? readAccessor(json, bin, p.indices) : null
+  }));
+}
+
+function buildNavGrid(file, cell = GRID_CELL) {
+  const prims = readNavmesh(file);
+
+  // vértices -> coordenadas de juego (x, y)
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const meshes = prims.map(({ pos, idx }) => {
+    const n = pos.length / 3, gx = new Float32Array(n), gy = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const nx = pos[i * 3] * 15, nz = pos[i * 3 + 2] * 15;
+      const x = (nx - NAV_MAP.ox) / NAV_MAP.sx, y = (-nz - NAV_MAP.oz) / NAV_MAP.sz;
+      gx[i] = x; gy[i] = y;
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    return { gx, gy, idx, n };
+  });
+  if (!Number.isFinite(minX)) throw new Error('navmesh vacía');
+
+  const x0 = minX - 2 * cell, y0 = minY - 2 * cell;
+  const w = Math.ceil((maxX - x0) / cell) + 3, h = Math.ceil((maxY - y0) / cell) + 3;
+  let walk = new Uint8Array(w * h);
+  const mark = (x, y) => {
+    const cx = Math.floor((x - x0) / cell), cy = Math.floor((y - y0) / cell);
+    if (cx >= 0 && cy >= 0 && cx < w && cy < h) walk[cy * w + cx] = 1;
+  };
+
+  for (const { gx, gy, idx, n } of meshes) {
+    const tris = idx ? idx.length / 3 : Math.floor(n / 3);
+    for (let t = 0; t < tris; t++) {
+      const a = idx ? idx[t * 3] : t * 3, b = idx ? idx[t * 3 + 1] : t * 3 + 1, c = idx ? idx[t * 3 + 2] : t * 3 + 2;
+      const ax = gx[a], ay = gy[a], bx = gx[b], by = gy[b], cx = gx[c], cy = gy[c];
+      mark(ax, ay); mark(bx, by); mark(cx, cy); mark((ax + bx + cx) / 3, (ay + by + cy) / 3);
+      const i0 = Math.max(0, Math.floor((Math.min(ax, bx, cx) - x0) / cell)), i1 = Math.min(w - 1, Math.floor((Math.max(ax, bx, cx) - x0) / cell));
+      const j0 = Math.max(0, Math.floor((Math.min(ay, by, cy) - y0) / cell)), j1 = Math.min(h - 1, Math.floor((Math.max(ay, by, cy) - y0) / cell));
+      if (i0 === i1 && j0 === j1) continue;
+      const area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+      if (area === 0) continue;
+      for (let j = j0; j <= j1; j++) {
+        const py = y0 + (j + 0.5) * cell;
+        for (let i = i0; i <= i1; i++) {
+          const px = x0 + (i + 0.5) * cell;
+          const d1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+          const d2 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+          const d3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+          if ((d1 >= 0 && d2 >= 0 && d3 >= 0) || (d1 <= 0 && d2 <= 0 && d3 <= 0)) walk[j * w + i] = 1;
+        }
+      }
+    }
+  }
+
+  // cerrar huecos de una celda (triángulos finos que no contienen ningún centro)
+  const filled = Uint8Array.from(walk);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    if (!walk[i] && walk[i - 1] + walk[i + 1] + walk[i - w] + walk[i + w] >= 3) filled[i] = 1;
+  }
+  walk = filled;
+
+  let cells = 0; for (let i = 0; i < walk.length; i++) cells += walk[i];
+  return { x0, y0, cell, w, h, walk, cells };
+}
+
+// ----------------------------------------------------------------------------------------
+// Log automático: todo lo que sale por consola (servidor y bots) se guarda también en
+// Log-AAAA-MM-DD_HH-MM-SS.txt (hora de inicio), junto al ejecutable. Variable LOG_DIR para cambiar la carpeta.
+// ----------------------------------------------------------------------------------------
+let logFile = null;
+
+function startFileLog() {
+  if (logFile) return logFile;
+  const d = new Date();
+  const p = (n, l = 2) => String(n).padStart(l, '0');
+  const name = `Log-${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}.txt`;
+  const dirs = [process.env.LOG_DIR, process.pkg ? path.dirname(process.execPath) : process.cwd(), os.tmpdir()].filter(Boolean);
+
+  for (const dir of dirs) {
+    const file = path.join(dir, name);
+    try { fs.writeFileSync(file, '\uFEFF'); logFile = file; break; } catch (err) { /* probar la siguiente carpeta */ }
+  }
+  if (!logFile) { console.error('No se pudo crear el fichero de log: no hay ninguna carpeta con permiso de escritura'); return null; }
+
+  let atLineStart = true;
+  // La pantalla principal consulta /api/estado 4 veces por segundo y el proceso principal imprime cada petición
+  // ('request on /api/estado GET' y luego el valor devuelto): esas líneas no se anotan en el fichero.
+  let omitirNull = false;
+  const esRuido = (linea) => {
+    if (linea === 'request on /api/estado GET') { omitirNull = true; return true; }
+    if (omitirNull && linea === 'null') { omitirNull = false; return true; }
+    return false;
+  };
+  const append = (chunk) => {
+    try {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      const t = new Date();
+      const stamp = `[${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}.${p(t.getMilliseconds(), 3)}] `;
+      let out = '';
+      for (const part of text.split(/(?<=\n)/)) {
+        if (!part) continue;
+        if (esRuido(part.replace(/\r?\n$/, ''))) continue;
+        if (atLineStart) out += stamp;
+        out += part;
+        atLineStart = part.endsWith('\n');
+      }
+      if (out) fs.appendFileSync(logFile, out);     // síncrono: no se pierde nada si el proceso muere
+    } catch (err) { /* el log nunca debe tumbar el servidor */ }
+  };
+  // La salida de los workers (bots) llega al proceso principal por process.stdout / process.stderr
+  for (const stream of [process.stdout, process.stderr]) {
+    const original = stream.write.bind(stream);
+    stream.write = (chunk, ...args) => { append(chunk); return original(chunk, ...args); };
+  }
+  process.on('exit', (code) => append(`Proceso finalizado (código ${code})\n`));
+
+  console.log(`Inicio: ${d.toISOString()} | log guardado en: ${logFile}`);
+  return logFile;
+}
+
+// ----------------------------------------------------------------------------------------
+// JUGADORES.txt: registro ACUMULATIVO (se añade en cada ejecución, nunca se borra) de los jugadores
+// que entran en la sala: fecha y hora, nombre y tipo (HUMANO / BOT del motor). Sin IP: no viaja en el protocolo.
+// Lo escribe solo este proceso (los 11 bots le informan de lo que ven y aquí se eliminan los duplicados).
+// ----------------------------------------------------------------------------------------
+const PLAYERS_FILE_NAME = 'JUGADORES.txt';
+const BOT_NAME = /^(\d+-)?Bot\d+$/i;        // los bots se llaman Bot01..BotNN; cualquier otro nombre es un humano
+const DUP_WINDOW_MS = 5000;                  // el mismo jugador visto por varios bots a la vez se anota una sola vez
+let playersFile = null;
+
+function two(n) { return String(n).padStart(2, '0'); }
+function stamp(d = new Date()) {
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
+
+function startPlayersLog() {
+  if (playersFile) return playersFile;
+  const dirs = [logFile ? path.dirname(logFile) : null, process.env.LOG_DIR, process.pkg ? path.dirname(process.execPath) : process.cwd(), os.tmpdir()].filter(Boolean);
+  for (const dir of dirs) {
+    const file = path.join(dir, PLAYERS_FILE_NAME);
+    try {
+      if (!fs.existsSync(file)) fs.writeFileSync(file, '\uFEFF# fecha hora | nombre | tipo | evento\n');
+      else fs.accessSync(file, fs.constants.W_OK);
+      playersFile = file;
+      break;
+    } catch (err) { /* probar la siguiente carpeta */ }
+  }
+  if (playersFile) console.log(`Registro de jugadores (acumulativo): ${playersFile}`);
+  else console.error(`No se pudo crear ${PLAYERS_FILE_NAME}: no hay ninguna carpeta con permiso de escritura`);
+  return playersFile;
+}
+
+function playersAppend(line) {
+  if (!playersFile) return;
+  try { fs.appendFileSync(playersFile, line + '\n'); } catch (err) { /* el registro nunca debe tumbar el servidor */ }
+}
+
+// ----------------------------------------------------------------------------------------
+// PARAMETROS.json: parámetros de la pantalla principal (IP, puerto, nº de bots y precisión de los bots).
+// Se guarda cada vez que cambian y se lee al arrancar, para dejar la pantalla como en la sesión anterior.
+// Está junto al log y a JUGADORES.txt. Es un JSON editable a mano; si se borra, vuelven los valores por defecto.
+// ----------------------------------------------------------------------------------------
+const PARAMS_FILE_NAME = 'PARAMETROS.json';
+const PARAMS_DEFAULT = { ip: '192.168.1.4', puerto: 8884, bots: 11, precision: 38 };   // los mismos valores que trae la página
+let paramsFile = null;
+
+function paramsDirs() {
+  return [logFile ? path.dirname(logFile) : null, process.env.LOG_DIR, process.pkg ? path.dirname(process.execPath) : process.cwd(), os.tmpdir()].filter(Boolean);
+}
+
+function asNumber(v) { return typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN; }
+
+/** Devuelve solo los campos válidos de src: nunca se guarda un valor fuera de rango. */
+function sanitizeParams(src) {
+  const out = {};
+  if (!src || typeof src !== 'object') return out;
+  if (typeof src.ip === 'string') {
+    const ip = src.ip.trim();
+    if (ip.length >= 1 && ip.length <= 253 && /^[A-Za-z0-9._:\-\[\]]+$/.test(ip)) out.ip = ip;
+  }
+  const port = asNumber(src.puerto);
+  if (Number.isInteger(port) && port >= 1 && port <= 65535) out.puerto = port;
+  const bots = asNumber(src.bots);
+  if (Number.isInteger(bots) && bots >= 1 && bots <= MAX_BOTS) out.bots = bots;
+  const precision = asNumber(src.precision);
+  if (Number.isFinite(precision) && precision >= 0 && precision <= 100) out.precision = Math.round(precision);
+  return out;
+}
+
+function loadParams() {
+  for (const dir of paramsDirs()) {
+    const file = path.join(dir, PARAMS_FILE_NAME);
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch (err) { continue; }     // no existe en esta carpeta
+    paramsFile = file;
+    try {
+      const saved = sanitizeParams(JSON.parse(text.replace(/^\uFEFF/, '')));
+      console.log(`Parámetros cargados de ${file}:`, JSON.stringify(saved));
+      return { ...PARAMS_DEFAULT, ...saved };
+    } catch (err) {
+      console.error(`${file} no es un JSON válido (${err.message}): se usan los valores por defecto`);
+      return { ...PARAMS_DEFAULT };
+    }
+  }
+  return { ...PARAMS_DEFAULT };
+}
+
+function writeParams(params) {
+  const text = JSON.stringify(params, null, 2) + '\n';
+  const candidates = [paramsFile, ...paramsDirs().map((dir) => path.join(dir, PARAMS_FILE_NAME))].filter(Boolean);
+  for (const file of candidates) {
+    try {
+      fs.writeFileSync(file, text);
+      if (file !== paramsFile) { paramsFile = file; console.log(`Parámetros de la pantalla guardados en ${file}`); }
+      return true;
+    } catch (err) { /* probar la siguiente carpeta */ }
+  }
+  console.error(`No se pudo guardar ${PARAMS_FILE_NAME}: no hay ninguna carpeta con permiso de escritura`);
+  return false;
+}
+
 class publicApi {
   router = new routerApi('');
-  bot = null
-  ip_server = "";
+  ip_server = '';
   port_server = 0;
-  #path_worker = path.join(__dirname, './../services/bot.service.js')
-  #path_waypoints_worker = path.join(__dirname, './../services/waypoints.service.js')
-  #workers = []
-  #waypoints_worker = null
   num_bots = 0;
-  mapper = {}
-  id_bot_mapper = {}
-  loggin = false
-  bot_master = true
-  packetQueue = null
-  pathfinding = null
+  #grid = undefined;              // rejilla de navegación (se calcula una vez, al primer arranque)
+
+  #workers = [];
+  #started = 0;                   // nº del último bot lanzado
+  #generation = 0;                // invalida arranques pendientes al desconectar / reconectar
+  #timers = new Set();
+  #seenPlayers = new Map();       // 'nombre|id' -> última vez que se anotó (para no duplicar)
+  #accuracy = DEFAULT_ACCURACY;   // precisión base de los bots (0..1), ajustable en caliente desde la pantalla principal
+  #telemetry = new Map();         // nº de bot -> { data, at } (último estado enviado por cada hilo)
+  #params = { ...PARAMS_DEFAULT };   // parámetros de la pantalla principal (los de PARAMETROS.json)
+  #humans = new Map();            // 'nombre|id' -> { slot, x, y, alive, seenAt } (humanos vistos por los bots)
+  #crashes = {};                  // relanzados seguidos por bot (para la espera creciente)
 
   constructor(bot) {
-    this.bot = bot
+    //startFileLog();
+    startPlayersLog();
+    this.#params = loadParams();
+    this.#accuracy = this.#params.precision / 100;    // la precisión guardada se aplica desde el primer bot
+    this.bot = bot;
     this.registerRoutes();
-
   }
 
   registerRoutes() {
-    // index
-    this.router.set_route("GET", "/", this.get_index.bind(this));
-    this.router.set_route("GET", "/index.js", this.get_index_js.bind(this));
-    this.router.set_route("GET", "/styles.css", this.get_styles_css.bind(this));
-    this.router.set_route("GET", "/map.obj", this.get_map.bind(this));
-    this.router.set_route("GET", "/navmesh3.glb", this.get_navmesh.bind(this));
-    this.router.set_route("GET", "/model.bot.obj", this.get_model.bind(this));
-    this.router.set_route("GET", "/pathfinder.worker.js", this.pathfinder.bind(this));
+    this.router.set_route('GET', '/', this.#serve('index.html', 'text/html; charset=utf-8'));
+    this.router.set_route('GET', '/index.js', this.#serve('index.js', 'text/javascript; charset=utf-8'));
+    this.router.set_route('GET', '/styles.css', this.#serve('styles.css', 'text/css; charset=utf-8'));
 
-    this.router.set_route("GET", "/api/connect", this.connect_client.bind(this));
-    this.router.set_route("POST", "/api/recive_start", this.recive_start.bind(this))
-    this.router.set_route("POST", "/api/action_bot", this.action_bot.bind(this))
-    this.router.set_route("GET", "/api/disconnect", this.disconnect_from_api.bind(this))
+    this.router.set_route('GET', '/api/estado', this.#json(() => this.#state()));
+    this.router.set_route('GET', '/mapa_vertigo.png', this.#serve('mapa_vertigo.png', 'image/png'));
+    this.router.set_route('POST', '/api/precision', this.set_precision.bind(this));
+    this.router.set_route('GET', '/api/parametros', this.#json(() => this.#params));
+    this.router.set_route('POST', '/api/parametros', this.set_parametros.bind(this));
+
+    this.router.set_route('POST', '/api/recive_start', this.recive_start.bind(this));
+    this.router.set_route('GET', '/api/disconnect', this.disconnect_from_api.bind(this));
   }
 
-  async get_index(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
+  // ------------------------------------------------------------------ estáticos
+  #headers(contentType, extra = {}) {
+    return {
+      ...extra,
+      'access-control-allow-origin': `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
+      'access-control-allow-methods': 'GET,POST,OPTIONS,PUT',
       'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/html; charset=utf-8',
-      ":status": 200,
-    }
-
-    const indexpath = path.join(__dirname, './../public/index.html');
-    let html = fs.readFileSync(indexpath);
-
-    const pathconfig = path.join(__dirname, './../config');
-    const ip_port_config = fs.readFileSync(pathconfig, { encoding: 'ascii' });
-    console.log(ip_port_config.split('//'))
-    if (ip_port_config.split('//').length > 0) {
-      html = html.toString("utf8").replace('value="192.168.1.128"', `value="${ip_port_config.split('//')[0]}"`)
-      html = html.toString("utf8").replace('value="8888"', `value="${(ip_port_config.split('//')[1])}"`)
-      html = html.toString("utf8").replace('value="2"', `value="${(ip_port_config.split('//')[2])}"`)
-      html = html.toString("utf8").replace('checked>', `${(ip_port_config.split('//')[3]) === 'true' ? 'checked' : ''}>`)
-      html = html.toString("utf8").replace('value="0.00"', `value="${(ip_port_config.split('//')[4]) ? parseFloat(ip_port_config.split('//')[4]) : 0.00}"`)
-      html = html.toString("utf8").replace('"difficult_span">0.00', `"difficult_span">${(ip_port_config.split('//')[4]) ? ip_port_config.split('//')[4] : '0.00'}`)
-      html = Buffer.from(html, 'utf8')
-
-    }
-    stream.respond(response)
-    stream.write(html)
-    stream.end()
-    return null
-  }
-  async get_styles_css(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/css; charset=utf-8',
-      ":status": 200,
-    }
-    const csspath = path.join(__dirname, './../public/styles.css');
-    const style_css = fs.readFileSync(csspath);
-    stream.respond(response)
-    stream.write(style_css)
-    stream.end()
-    return null
-  }
-  async pathfinder(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/javascript; charset=utf-8',
-      ":status": 200,
-    }
-    const pathworker = path.join(__dirname, './../public/pathfinder.worker.js');
-    const index_js = fs.readFileSync(pathworker);
-    stream.respond(response)
-    stream.write(index_js)
-    stream.end()
-    return null
-  }
-  async get_index_js(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/javascript; charset=utf-8',
-      ":status": 200,
-    }
-    const pathjs = path.join(__dirname, './../public/index.js');
-    const index_js = fs.readFileSync(pathjs);
-    stream.respond(response)
-    stream.write(index_js)
-    stream.end()
-    return null
+      'access-control-allow-headers': 'Content-Type, Cookies',
+      'content-type': contentType,
+      ':status': 200
+    };
   }
 
-  async get_navmesh(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/plain; charset=utf-8',
-      ":status": 200,
+  #json(producer) {
+    return async (stream) => {
+      try {
+        const body = JSON.stringify(producer());
+        stream.respond(this.#headers('application/json; charset=utf-8', { 'cache-control': 'no-store' }));
+        stream.end(body);
+      } catch (err) {
+        console.error('respuesta JSON:', err.message);
+        if (!stream.headersSent) stream.respond({ ':status': 500 });
+        stream.end();
+      }
+      return null;
+    };
+  }
+
+  /** Estado de los bots y de los jugadores humanos para la pantalla principal. */
+  #state() {
+    const now = Date.now();
+    const bots = [];
+    for (const [n, t] of [...this.#telemetry.entries()].sort((a, b) => a[0] - b[0]).slice(0, MAP_BOTS)) {
+      const { humanos, ...datos } = t.data;
+      bots.push({ n, ...datos, activo: now - t.at < TELEMETRY_STALE_MS });
+      for (const h of humanos || []) this.#trackHuman(h, t.at - h.edad);
+    }
+    return { precision: Math.round(this.#accuracy * 100), bots, humanos: this.#humansForMap(now) };
+  }
+
+  /** Cada bot ve a todos los jugadores; aquí se unifican (clave nombre|id) y se les asigna una sigla H1, H2... estable mientras estén en la sala. */
+  #trackHuman(h, seenAt) {
+    const key = `${h.name}|${h.id}`;
+    let cur = this.#humans.get(key);
+    if (!cur) {
+      const used = new Set([...this.#humans.values()].map((v) => v.slot));
+      let slot = 1;
+      while (used.has(slot)) slot++;
+      cur = { slot, seenAt: 0 };
+      this.#humans.set(key, cur);
+    }
+    if (seenAt >= cur.seenAt) Object.assign(cur, { x: h.x, y: h.y, alive: h.alive, seenAt });
+  }
+
+  #humansForMap(now) {
+    for (const [key, h] of this.#humans) if (now - h.seenAt > HUMAN_EXPIRE_MS) this.#humans.delete(key);
+    return [...this.#humans.values()].sort((a, b) => a.slot - b.slot).slice(0, MAP_HUMANS)
+      .map((h) => ({ h: h.slot, x: h.x, y: h.y, vivo: h.alive }));   // sin nombres: solo siglas
+  }
+
+  #serve(file, contentType) {
+    return async (stream) => {
+      try {
+        const data = fs.readFileSync(path.join(PUBLIC_DIR, file));
+        stream.respond(this.#headers(contentType));
+        stream.end(data);
+      } catch (err) {
+        console.error(`No se pudo servir ${file}:`, err.message);
+        if (!stream.headersSent) stream.respond({ ':status': 404 });
+        stream.end();
+      }
+      return null;
+    };
+  }
+
+  // ------------------------------------------------------------------ API
+  async recive_start(stream) {
+    const body = await this.get_body(stream);
+    const ip = body && typeof body.ip_server === 'string' ? body.ip_server.trim() : '';
+    const port = body ? parseInt(body.port_server, 10) : NaN;
+    const num = body ? parseInt(body.num_bots, 10) : NaN;
+
+    if (!ip || !(port > 0 && port < 65536) || !(num >= 1 && num <= MAX_BOTS)) {
+      console.error('recive_start: parámetros no válidos', body);
+      stream.write('');
+      stream.end();
+      return Promise.resolve([false, 204]);
     }
 
-    const pathmap = path.join(__dirname, './../public/navmesh.obj');
-    const map = fs.readFileSync(pathmap);
-    stream.respond(response)
-    stream.write(map)
-    stream.end()
-    return null
+    this.#saveParams({ ip, puerto: port, bots: num });   // la próxima sesión arranca con estos datos
+    this.#stopWorkers();                       // evita bots duplicados si ya había una sesión
+    this.ip_server = ip;
+    this.port_server = port;
+    this.num_bots = num;
+    this.#seenPlayers.clear();
+    this.#telemetry.clear();
+    this.#humans.clear();
+    playersAppend(`\n=== ${stamp()} | motor iniciado: ${num} bots -> ${ip}:${port} ===`);
+    console.log('body', body);
+
+    this.#started = 0;
+    this.#launch(1);
+
+    stream.write('');
+    stream.end();
+    return Promise.resolve([false, 204]);
   }
-  async get_map(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/plain; charset=utf-8',
-      ":status": 200,
+
+  /** Guarda los campos válidos de `partial` en PARAMETROS.json (solo si algo cambia). Devuelve los campos válidos. */
+  #saveParams(partial) {
+    const valid = sanitizeParams(partial);
+    const next = { ...this.#params, ...valid };
+    if (Object.keys(valid).length && JSON.stringify(next) !== JSON.stringify(this.#params)) {
+      this.#params = next;
+      writeParams(next);
     }
-    const pathmap = path.join(__dirname, './../public/map.obj');
-    const map = fs.readFileSync(pathmap);
-    stream.respond(response)
-    stream.write(map)
-    stream.end()
-    return null
+    return valid;
   }
-  async get_model(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/plain; charset=utf-8',
-      ":status": 200,
-    }
-    const pathmodel = path.join(__dirname, './../public/model.bot.obj');
-    const model = fs.readFileSync(pathmodel);
-    stream.respond(response)
-    stream.write(model)
-    stream.end()
-    return null
-  }
-  async connect_client(stream, headers, params) {
 
-    stream.respond({
-      'content-type': 'text/event-stream; charset=utf-8',
-      ':status': 200,
-    });
-    const msg_event = JSON.stringify({
-      hello: 'world'
-    })
-    this.bot.set_stream(stream)
-    this.bot.send_event(msg_event)
-
-  }
-  starter() {
-    if (this.number_bot_starts <= this.num_bots) {
-      console.log(`create new bot order! ${this.number_bot_starts}`)
-
-      this.start_bots(() => {
-
-        this.starter()
-      }, this.number_bot_starts).then(async () => {
-      }).catch(err => new Error(err))
-
-
+  #applyAccuracy(percent) {
+    this.#accuracy = percent / 100;
+    for (const worker of this.#workers) {
+      try { worker.postMessage(JSON.stringify({ type: 'accuracy', data: this.#accuracy })); } catch (err) { console.error(err.message); }
     }
   }
-  action_msg(obj_msg, first_msg_callback, number_worker_dad) {
-    const { type, number_worker, data } = obj_msg
-    switch (type) {
-      case 'listening':
-        console.log(type, number_worker, data)
 
-        break;
-      case 'start':
-
-        break;
-      case 'msg_to_frontend':
-        this.bot.send_event(data)
-        break;
-      case 'next':
-        first_msg_callback()
-        break;
-      case 'calc_waypoints':
-
-        setTimeout(() => {
-          //const res = this.#waypoints_worker.postMessage(JSON.stringify({ type: 'calc_waypoints', data: { player_cords: data.player_cords, bot_cords: data.bot_cords, number_worker: number_worker_dad } }))
-          //console.log('res calc_waypoints in api: ', res)
-        }, 10)
-
-        //this.#waypoints_worker.postMessage(JSON.stringify({ type: 'calc', data: { player_cords: data.player_cords, bot_cords: data.bot_cords, number_worker: number_worker_dad } }))
-        //this.#waypoints_worker.postMessage(JSON.stringify({ type: 'calc_patrol_points', data: { player_cords: data.player_cords, bot_cords: data.bot_cords, number_worker: number_worker_dad } }))
-        break;
-      case 'waypoints':
-        console.log('data', data, "'set_waypoints', { waypoints: data.waypoints }': ", 'set_waypoints', { waypoints: data.waypoints }, number_worker)
-        this.#send_msg_to_worker(number_worker, 'set_waypoints', { waypoints: data.waypoints })
-        break;
-      case 'calc_patrol_points':
-        this.#waypoints_worker.postMessage(JSON.stringify({ type: 'calc_patrol_points', data: { player_cords: data.player_cords, bot_cords: data.bot_cords, number_worker: number_worker_dad } }))
-        break;
-      case 'patrol_points':
-        console.log('data', data, "'set_patrol_points', { patrol_points: data.patrol_points }': ", 'set_patrol_points', { patrol_points: data.patrol_points }, number_worker)
-        this.#send_msg_to_worker(number_worker, 'set_patrol_points', { patrol_points: data.patrol_points })
-        break;
-      default:
-        const err = new Error(`worker msg type ${type} not recongnice:`)
-        console.error(err)
-        throw new Error(err)
-        break;
+  async set_precision(stream) {
+    const body = await this.get_body(stream);
+    const value = body ? Number(body.valor) : NaN;
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      stream.respond({ ...this.#headers('application/json; charset=utf-8'), ':status': 400 });
+      stream.end(JSON.stringify({ error: 'valor debe estar entre 0 y 100' }));
+      return null;
     }
-
+    this.#applyAccuracy(value);
+    this.#saveParams({ precision: value });
+    stream.respond(this.#headers('application/json; charset=utf-8', { 'cache-control': 'no-store' }));
+    stream.end(JSON.stringify({ precision: Math.round(value) }));
+    return null;
   }
-  #send_msg_to_worker(number_worker, type, data) {
+
+  /** La pantalla principal envía aquí los campos que el usuario cambia (ip, puerto, bots, precision). */
+  async set_parametros(stream) {
+    const body = await this.get_body(stream);
+    const valid = sanitizeParams(body);
+    if (!Object.keys(valid).length) {
+      stream.respond({ ...this.#headers('application/json; charset=utf-8'), ':status': 400 });
+      stream.end(JSON.stringify({ error: 'ningún parámetro válido' }));
+      return null;
+    }
+    if (valid.precision !== undefined) this.#applyAccuracy(valid.precision);
+    this.#saveParams(valid);
+    stream.respond(this.#headers('application/json; charset=utf-8', { 'cache-control': 'no-store' }));
+    stream.end(JSON.stringify({ ...this.#params }));
+    return null;
+  }
+
+  async disconnect_from_api(stream) {
+    console.log('!disconnect all bots');
+    this.#stopWorkers();
+    stream.write('');
+    stream.end();
+    return [];
+  }
+
+  async disconnect() {
+    this.#stopWorkers();
+  }
+
+  // ------------------------------------------------------------------ bots
+  #getGrid() {
+    if (this.#grid !== undefined) return this.#grid;
+    const file = path.join(PUBLIC_DIR, 'navmesh.glb');
     try {
-      console.log(`this.#workers[number_worker]: ${type} ${this.#workers.length}: number_worker: ${number_worker}`)
-      if(!!this.#workers[number_worker]){
-        this.#workers[number_worker].postMessage(JSON.stringify({
-          type,
-          data
-        }));
-      }
+      const t0 = Date.now();
+      this.#grid = buildNavGrid(file);
+      const g = this.#grid;
+      console.log(`rejilla de navegación: ${g.w}x${g.h} celdas, ${(100 * g.cells / (g.w * g.h)).toFixed(1)}% transitable (${Date.now() - t0} ms)`);
     } catch (err) {
-      console.error(new Error(err.stack))
-      throw new Error(err.stack)
+      console.error(`navegación no disponible (${err.message}): los bots se moverán sin mapa`);
+      this.#grid = null;
     }
+    return this.#grid;
   }
-  process_msg(str_msg) {
+
+  /** Lanza el bot nº i. El siguiente se lanza cuando este avisa con 'next' (o al agotarse el plazo). */
+  #launch(i, restart = false) {
+    const generation = this.#generation;
+    if (!restart) this.#started = i;
+
+    let worker;
     try {
-      return JSON.parse(str_msg)
+      worker = new Worker(WORKER_PATH, {
+        workerData: {
+          number_bot: i,
+          nav_grid: this.#getGrid(),
+          accuracy: this.#accuracy,
+          ip_connect: this.ip_server,
+          port_connect: this.port_server
+        }
+      });
     } catch (err) {
-      console.error(new Error(err.stack))
-      throw new Error(err.stack)
-    }
-  }
-  async recive_start(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/html; charset=utf-8',
-      ":status": 200,
+      console.error(`No se pudo lanzar el bot ${i}:`, err.message);
+      return;
     }
 
-    const body = await this.get_body(stream)
+    let advanced = restart;      // un relanzado no encadena el arranque del siguiente bot
+    const startedAt = Date.now();
+    const advance = () => {
+      if (advanced || generation !== this.#generation) return;
+      advanced = true;
+      clearTimeout(timer);
+      this.#timers.delete(timer);
+      if (this.#started < this.num_bots) this.#launch(this.#started + 1);
+    };
+    const timer = restart ? null : setTimeout(advance, NEXT_TIMEOUT_MS);
+    if (timer) this.#timers.add(timer);
 
-    this.ip_server = body.ip_server;
-    this.port_server = body.port_server;
-    this.num_bots = body.num_bots;
-    this.bots_can_talk = body.bots_can_talk
-    this.difficult = body.difficult
-    const pathmap = path.join(__dirname, './../config');
-    fs.writeFileSync(pathmap, `${this.ip_server}//${this.port_server}//${this.num_bots}//${this.bots_can_talk}//${this.difficult}`);
-
-    this.bot_master = true
-
-    this.number_bot_starts = 1
-    setTimeout(async () => {
-      await this.start_bots(() => this.starter(), this.number_bot_starts)
-    }, 1200)
-
-
-    //const helloClient = Buffer.from("000221a5011242191fb8bb154e4401763631007932", "hex")
-    //const hello_response = await this.send_package_to_server(this.number_bot_starts, helloClient)
-
-    //stream.respond(response)
-    stream.write('')
-    stream.end()
-    console.log("body", body)
-    return Promise.resolve([false, 204])
-  }
-  async action_bot(stream, headers, params) {
-    const response = {
-      "access-control-allow-origin": `${process.env.PROT_FRONT}://${process.env.DOMAIN_FRONT}:${process.env.PORT_FRONT}`,
-      "access-control-allow-methods": "GET,POST,OPTIONS,PUT",
-      'Access-Control-Allow-Credentials': true,
-      "access-control-allow-headers": "Content-Type, Cookies",
-      'content-type': 'text/html; charset=utf-8',
-      ":status": 200,
-    }
-    stream.respond(response)
-    try {
-      const body = await this.get_body(stream)
-
-      if (body.state_bot === "navmesh_load" && body.data) {
-        console.log('prepare pathfinding', body.data)
-
-        this.#waypoints_worker = new Worker(this.#path_waypoints_worker, {
-          workerData: { body_data: body.data, ZONE: this.ZONE }
-        });
-        this.#waypoints_worker.on('message', (msg_worker) => {
-          this.action_msg(this.process_msg(msg_worker))
-        });
-        this.#waypoints_worker.on('error', (err) => {
-          console.error(new Error(err.stack))
-          throw new Error(err.stack)
-        });
-        this.#waypoints_worker.on('exit', (code) => {
-          if (code !== 0)
-            return Promise.reject(new Error(`Worker stopped with exit code ${code}`));
-        });
-        stream.write('')
-        stream.end()
-        return
+    worker.on('message', (raw) => {
+      let msg;
+      try { msg = JSON.parse(raw); } catch (err) { console.error('mensaje de bot no válido:', err.message); return; }
+      switch (msg.type) {
+        case 'listening': console.log(msg.type, msg.number_worker, msg.data); break;
+        case 'next': advance(); break;
+        case 'player': this.#onPlayer(msg.data); break;
+        case 'telemetry': if (generation === this.#generation) this.#telemetry.set(msg.number_worker, { data: msg.data, at: Date.now() }); break;
+        default: console.warn(`mensaje de bot no reconocido: ${msg.type}`);
       }
-
-      
-      if ('forward_move' === body.state_bot) {
-        
-        this.#send_msg_to_worker(body.id_bot, 'action_bot', { type: 'forward_move' })
-
-      }
-
-      if (body.state_bot === "camera_right") {
-        
-        this.#send_msg_to_worker(body.id_bot, 'action_bot', { type: 'camera_right', value: body.data })
-      }
-      if (body.state_bot === "camera_left") {
-        
-        this.#send_msg_to_worker(body.id_bot, 'action_bot', { type: 'camera_left', value: body.data })
-      }
-      if (body.state_bot === "shot") {
-        
-        this.#send_msg_to_worker(body.id_bot, 'action_bot', { type: 'shot', value: body.data })
-      }
-      //stream.respond(response)
-      stream.write('')
-      stream.end()
-
-      return Promise.resolve([false, 204])
-    } catch (err) {
-      console.error(new Error(err.stack))
-      throw new Error(err)
-    }
-  }
-  async start_bots(first_msg_callback, i) {
-    const obj_starter = await this.get_server_and_port(i)
-    if (this.loggin) {
-      console.log(`new bot: id_bot${i} port: ${obj_starter.port}`);
-    }
-    const worker = new Worker(this.#path_worker, {
-      workerData: { difficult: this.difficult, bots_can_talk: this.bots_can_talk, number_bot: i, body_data: this.body_data, bot_master: this.bot_master, bot_helper: this.bot, ZONE: this.ZONE, ip_connect: this.ip_server, port_connect: this.port_server }
     });
-    this.number_bot_starts++
-
-    this.bot_master = false
-    this.#workers.push(worker)
-    const number_worker = this.#workers.length - 1
-    worker.on('message', (msg_worker) => {
-      this.action_msg(this.process_msg(msg_worker), first_msg_callback, number_worker)
-    });
-    worker.on('error', (err) => {
-      console.error(new Error(err.stack))
-      throw new Error(err.stack)
-    });
+    // Un fallo de un bot no debe tumbar el proceso principal
+    worker.on('error', (err) => console.error(`bot ${i} falló:`, err && err.stack));
+    // El motor debe seguir siempre activo: si el hilo de un bot muere por un error, se relanza (con espera creciente)
     worker.on('exit', (code) => {
-      if (code !== 0)
-        return Promise.reject(new Error(`Worker stopped with exit code ${code}`));
+      const idx = this.#workers.indexOf(worker);
+      if (idx >= 0) this.#workers.splice(idx, 1);
+      if (worker.stopping || generation !== this.#generation) return;
+      const ran = Date.now() - startedAt;
+      this.#crashes[i] = ran > 60000 ? 0 : (this.#crashes[i] || 0) + 1;
+      const wait = Math.min(30000, 3000 * 2 ** Math.max(0, this.#crashes[i] - 1));
+      console.warn(`bot ${i} terminó inesperadamente (código ${code}); se relanza en ${wait / 1000} s`);
+      const t = setTimeout(() => { this.#timers.delete(t); if (generation === this.#generation) this.#launch(i, true); }, wait);
+      this.#timers.add(t);
     });
 
-  }
-  get_server_and_port(i) {
-    return new Promise((resolve, reject) => {
-
-      const server = dgram.createSocket('udp4');
-
-      server.on('listening', () => {
-        const address = server.address();
-        resolve({ server: server, port: address.port })
-
-      });
-      server.on('error', (err) => {
-        console.error(`Error en el servidor: ${err.message}`);
-        server.close();
-      });
-      const HOST = '0.0.0.0';
-      server.bind(HOST);
-    })
+    this.#workers.push(worker);
   }
 
-  async handler_message(msg, rconf, addr) {
-    if (this.loggin) {
-      console.log(`Mensaje recibido: id_bot:  ${this.packetQueue.mapper[addr.port].number_bot} ${addr.port} \n${msg.toString('hex')}`);
-
-      console.log('handler_message')
+  /**
+   * Un bot informa de una ficha de jugador: 'fd' = acaba de entrar, 'fe' = ya estaba en la sala al entrar el bot,
+   * 'self' = el propio bot. Los 11 bots ven lo mismo, así que aquí se eliminan los duplicados.
+   */
+  #onPlayer(data) {
+    if (!data) return;
+    const name = String(data.name || '').replace(/[^\x20-\x7e\u00a0-\u00ff]/g, '').trim();
+    if (!name) return;
+    const key = `${name}|${data.id}`, now = Date.now(), last = this.#seenPlayers.get(key);
+    const kind = BOT_NAME.test(name) ? 'BOT del motor' : 'HUMANO';
+    let event;
+    if (data.event === 'fe') {
+      if (last !== undefined) return;                                   // ya anotado en esta ejecución
+      event = 'ya estaba en la sala';
+    } else {                                                           // 'fd' o 'self': entra ahora
+      if (last !== undefined && now - last < DUP_WINDOW_MS) return;     // el mismo ingreso visto por otro bot
+      event = kind === 'HUMANO' ? 'se conecta' : 'entra';
     }
-    const responses = this.packetQueue.mapper[addr.port].bot.handler_message(msg, rconf)
-    const id_bot = this.packetQueue.mapper[addr.port].number_bot
-    if (!responses) {
-      console.log(`[handler_message]: bot nº ${id_bot} msg not recognize`, msg.toString('hex'))
-      console.error(new Error(`[handler_message]: bot nº ${id_bot} msg not recognize`))
-      return
-    }
-
-    for (let msg_to_server of responses) {
-      if (!msg_to_server.is_external) {
-        const now = new Date();
-
-        const pad = (n) => n.toString().padStart(2, '0');
-        const formattedDate =
-          pad(now.getDate()) + '/' +
-          pad(now.getMonth() + 1) + '/' +
-          now.getFullYear() + ' ' +
-          pad(now.getHours()) + ':' +
-          pad(now.getMinutes()) + ':' +
-          pad(now.getSeconds()) + '.' +
-          now.getMilliseconds().toString().padStart(3, '0');
-        console.log(`${formattedDate}: Nueva resupuesta enviada bot_${id_bot}: ${msg_to_server.toString('hex')} al mensaje: ${msg.toString('hex')}`)
-        await this.send_package_to_server(id_bot, msg_to_server)
-      } else {
-        for (let respawn of msg_to_server.arr_respawns) {
-          const bot_port = this.packetQueue.idBotMapper[respawn.bot]
-          if (!this.packetQueue.mapper[bot_port].bot.in_game) {
-            console.log(`bot no spawn: ${this.packetQueue.mapper[bot_port].bot}`)
-            //mapper[bot_port].bot.spawn(respawn.cords)
-          }
-
-        }
-      }
-
-    }
-
-
+    this.#seenPlayers.set(key, now);
+    playersAppend(`${stamp()} | ${name} | ${kind} | ${event}`);
   }
-  send_package_to_server(id_bot, buf) {
-    return new Promise((resolve, reject) => {
-      this.packetQueue.mapper[this.packetQueue.idBotMapper[id_bot]].server.send(buf, this.port_server, this.ip_server, (err) => {
-        if (err) {
-          console.error(`Error al clientHello: ${err.message}`);
-          resolve(false)
-        } else {
-          if (this.loggin) {
-            console.log(`Mensaje enviado: id_bot: ${id_bot} ${this.packetQueue.idBotMapper[id_bot]} \n${buf.toString('hex')}`);
 
-            console.log('handler_message')
-          }
-          resolve(true)
+  /** Pide a todos los bots que salgan de la partida y termina sus hilos. */
+  #stopWorkers() {
+    this.#generation++;
+    this.#telemetry.clear();
+    this.#humans.clear();
+    for (const t of this.#timers) clearTimeout(t);
+    this.#timers.clear();
 
-        }
-      });
-    }) //this.packetQueue.send(id_bot, buf);
-
+    const workers = this.#workers;
+    this.#workers = [];
+    if (workers.length) playersAppend(`=== ${stamp()} | bots desconectados ===`);
+    for (const w of workers) {
+      w.stopping = true;
+      try { w.postMessage(JSON.stringify({ type: 'disconnect' })); } catch (err) { console.error(err.message); }
+      setTimeout(() => { w.terminate().catch(() => { }); }, WORKER_GRACE_MS);
+    }
   }
+
   get_body(stream) {
-    return new Promise((resolve, reject) => {
-      let body = ''
-      stream.on('data', (chunk) => { body = body + chunk })
+    return new Promise((resolve) => {
+      let body = '';
+      stream.on('data', (chunk) => { body += chunk; });
       stream.on('end', () => {
-        try {
-          resolve(JSON.parse(body))
-        } catch (err) {
-          resolve(false)
-        }
-      })
-    })
-  }
-  async disconnect_from_api(stream, headers, params) {
-    console.log('!disconnect all bots')
-    for (let bot in this.#workers) {
-      this.#send_msg_to_worker(bot, 'disconnect')
-    }
-    stream.write('')
-    stream.end()
-
-    return []
-  }
-  async disconnect(stream, headers, params) {
-
-    for (let bot in this.#workers) {
-      this.#send_msg_to_worker(bot, 'disconnect')
-    }
-
-
+        try { resolve(JSON.parse(body)); } catch (err) { resolve(false); }
+      });
+    });
   }
 }
 
+publicApi.buildNavGrid = buildNavGrid;
 module.exports = publicApi;

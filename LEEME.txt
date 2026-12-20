@@ -1,0 +1,90 @@
+TORRENTE ONLINE BOT - ficheros actualizados - (2026 - By Gunner!!! & srXendo)
+===================================================================
+
+Copiar cada fichero a su carpeta, relativa a resources\app (sustituyendo el existente):
+
+  main.js                   -> resources\app\ (raíz): sin DevTools; ventana de 1000x660 de contenido
+  apis/public.api.js        -> carpeta apis\ (junto a router.api.js)
+  services/bot.service.js   -> carpeta services/
+  public/index.html         -> carpeta public/
+  public/index.js           -> carpeta public/
+  public/styles.css         -> carpeta public/
+  public/mapa_vertigo.png   -> carpeta public/ (NUEVO: imagen del escenario para el mapa)
+
+public/navmesh.glb debe seguir en su sitio (el servidor lo convierte en una rejilla de
+navegación al arrancar los bots). router.api.js no cambia.
+
+Ya NO se usan (se pueden borrar, tras comprobar con Select-String que nada más los referencia):
+  helpers\packetQueue.js, public\pathfinder.worker.js, public\navmesh3.glb y la carpeta node_modules
+  (solo contiene three y three-pathfinding, que los bots y public.api.js ya no usan).
+  Los .obj de la vista 3D ya no existen en la instalación.
+Conservar: public\navmesh.glb, router.api.js, JUGADORES.txt, PARAMETROS.json, Histórico-Jugadores.txt y la carpeta docs\ (mapas del juego).
+
+PANTALLA PRINCIPAL (versión actual)
+  - Estilo moderno (tema oscuro): conexión, deslizador de precisión, leyenda de bots y mapa.
+  - Máximo 32 bots (página y API): Aunque lo recomendable es 11.
+  - Deslizador "Precisión de los bots" (0-100 %, por defecto 38 %): se aplica en caliente. Es la probabilidad base de
+    acierto por disparo a corta distancia; baja con la distancia (fórmula original). Con 38 % la mecánica es la de siempre.
+  - Mapa 2D en tiempo real (4 veces por segundo) sobre public/mapa_vertigo.png (zonas oscuras = no transitables).
+    La imagen está calibrada con 69.764 posiciones reales de jugadores (96 % caen en zona clara).
+      · Bots: círculo de color con su número (máximo 12). Círculo hueco = muerto o esperando reaparecer.
+        Anillo rojo y texto rojo = bot PARADO (más de 15 s sin moverse ni disparar).
+      · Humanos: cuadrado blanco con sigla H1, H2... (sin nombre). La sigla se libera al salir el jugador.
+    Leyenda: M = muertes, B = bajas, % = impactos/disparos.
+  - Las consultas del mapa (/api/estado) no se anotan en el fichero Log (sí salen por consola).
+  - La ruta /api/mapa ya no existe (el mapa es la imagen).
+
+PARAMETROS.json (novedad)
+  - Guarda la IP, el puerto, el número de bots y la precisión de la pantalla principal, y los recupera en la
+    próxima sesión (también arranca los bots con la precisión guardada).
+  - Está junto al log y a JUGADORES.txt. Se guarda al cambiar un campo (al salir de él o pulsar Intro), al mover
+    el deslizador y al pulsar Conectar. Solo se guardan valores válidos (bots 1-12, puerto 1-65535, precisión 0-100).
+  - Es un JSON editable a mano. Para volver a los valores por defecto (192.168.1.4, 8884, 11 bots, 38 %) basta con
+    borrarlo. Si está dañado se usan los valores por defecto y se repara en el siguiente cambio.
+
+LOG AUTOMATICO (desactivado)
+  Cada ejecución crea Log-AAAA-MM-DD_HH-MM-SS.txt (hora de inicio) en la carpeta del
+  ejecutable. Variable de entorno LOG_DIR para cambiar la carpeta.
+  Contiene todo lo que sale por consola, incluidas las líneas [Bot01#3] ..., con hora.
+
+ARMA DE LOS BOTS
+  Pistola = arma id 5 (confirmado con el HUD de los vídeos: icono de pistola, 50 balas).
+  Otras ids vistas: 7 recortada, 11 ametralladora, 14 granada, 16 subfusil.
+
+CAMBIOS DE LA VERSION DEL 31-OCT (basados en capturas, vídeos y log de la sala pública)
+  - Las tramas se numeran de forma consecutiva, como el cliente humano. Antes se repetían números y el servidor
+    descartaba en silencio ~1 de cada 4 mensajes de un solo envío (soltar arma, pedir reaparecer...).
+  - La recuperación cierra la sesión por completo (02 -> 7f00 df -> 3f08) antes de reentrar. Antes el servidor
+    tardaba 40-50 s en readmitir al bot.
+  - Al cambiar de sesión se reinicia la lista anti-retransmisiones (podía ignorar la primera trama de la sesión nueva).
+  - Opcodes nuevos reconocidos: 0xee y 0xdb.
+
+JUGADORES.txt
+  Registro ACUMULATIVO (se añade en cada ejecución, nunca se borra) de los jugadores que entran en la sala.
+  Está junto al fichero Log-... (carpeta del ejecutable, o LOG_DIR). Una línea por jugador:
+      fecha hora | nombre | tipo | evento
+      2026-10-29 22:10:41 | Rey | HUMANO | se conecta
+      2026-10-29 22:10:22 | JUGADOR1 | HUMANO | ya estaba en la sala
+      2026-10-29 22:10:22 | Bot03 | BOT del motor | entra
+  - HUMANO = cualquier nombre que no sea BotNN; BOT del motor = Bot01, Bot02...
+  - 'se conecta' = el motor lo vio entrar; 'ya estaba en la sala' = estaba al arrancar el motor.
+  - Si un humano sale y vuelve a entrar, se anota otra vez. Cada arranque del motor abre un bloque '=== ... ==='.
+  - No lleva IP: el protocolo del juego no la envía.
+
+ESPERA DEL SERVIDOR DE JUEGOS
+  Si el servidor de la sala está apagado al lanzar los bots, o se cae a mitad de partida, los bots NO se paran:
+  reintentan cada 3 s y, cuando el servidor vuelve, entran solos.
+  Log: '[Bot01] esperando al servidor de juegos en IP:puerto...' y '[Bot01] servidor de juegos disponible (tras N s)'.
+  Si el hilo de un bot muere por un error, public.api.js lo relanza (3 s, con espera creciente).
+
+DIAGNOSTICO EN EL LOG
+  [BotNN#id] estado: ...        cada 30 s: fase, posición, sondeos/s, syncs enviados, muertes, bajas.
+  [BotNN#id] pide reaparecer (intento N)   si un bot tarda en reaparecer.
+  [BotNN#id] RECUPERACIÓN: motivo ...      el bot detectó que el servidor dejó de aceptar sus datos
+                                           (sin_sondeos, secuencia_parada, sin_reaparicion) y reentra con id nuevo.
+  Si ves RECUPERACIÓN o 'intento' repetidos, manda ese log: indica la causa de los bots que se quedaban parados.
+
+AJUSTES DE LOS BOTS
+  Bloque CFG al principio de services/bot.service.js: puntería (ACCURACY), alcance (FIRE_RANGE),
+  cadencia de la pistola (FIRE_MS), velocidad, preferencia por humanos (HUMAN_BIAS) y búsqueda (HUNT_CHANCE).
+  AUTO_CONECTAR al principio de public/index.js (true = conecta al abrir la página).
